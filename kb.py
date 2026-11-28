@@ -32,6 +32,15 @@ KB_PATH = Path(os.getenv("KB_PATH", "data/kb.json"))
 # documentos (p.ex. endereços internos que não devem chegar ao público).
 KB_STRIP_PATTERN = os.getenv("KB_STRIP_PATTERN", "")
 CHUNK_CHARS = int(os.getenv("KB_CHUNK_CHARS", "1200"))
+# Pesquisa: "bm25" (por defeito) ou "semantica" (grafo + embeddings locais,
+# com BM25 como recurso). Ver _build_semantica().
+KB_BACKEND = os.getenv("KB_BACKEND", "bm25").lower()
+# Multilingue: o modelo por defeito do Semantica (bge-small-en) só percebe inglês.
+KB_EMBED_MODEL = os.getenv("KB_EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+KB_GRAPH_HOPS = int(os.getenv("KB_GRAPH_HOPS", "1"))
+# Semelhança mínima (cosseno) de um excerto; abaixo disto conta como "não
+# encontrado" e a pesquisa passa para o BM25.
+KB_MIN_SCORE = float(os.getenv("KB_MIN_SCORE", "0.3"))
 
 
 def doc(key, lang, title, url, lines):
@@ -152,10 +161,89 @@ def tokens(text: str):
     return [w[:6] for w in re.findall(r"[a-z0-9]+", text) if w not in STOPWORDS]
 
 
+def _build_semantica(docs):
+    """Grafo Semantica (ContextGraph) + índice vetorial com embeddings locais.
+
+    Cada pedaço é um nó do grafo, ligado ao pedaço seguinte da mesma fonte:
+    o SemanticaRetriever encontra os pedaços mais próximos da pergunta e
+    _semantica_scores junta-lhes os seguintes (o resto da secção ou da página).
+    O id de cada nó é a posição do documento em `docs` (as keys repetem-se
+    entre línguas).
+    """
+    from semantica.context import ContextGraph
+    from semantica.embeddings import EmbeddingGenerator
+    import semantica.vector_store.vector_store as vs_module
+    from semantica.vector_store import HybridSearch, VectorStore
+    from integrations.langchain import SemanticaRetriever
+
+    embedder = EmbeddingGenerator(text={"method": "fastembed", "model_name": KB_EMBED_MODEL})
+    info = embedder.get_methods_info()["text"]
+    # Se o modelo não carregar, o Semantica passa em silêncio para embeddings
+    # "hash", que não percebem o sentido das frases: aí mais vale o BM25.
+    if info.get("method") != "fastembed" or not info.get("model_loaded"):
+        raise RuntimeError(f"modelo de embeddings {KB_EMBED_MODEL!r} não carregou ({info})")
+
+    # O VectorStore cria o seu próprio EmbeddingGenerator (bge-small-en, mais
+    # um download e mais RAM); entregamos-lhe este.
+    vs_module.EmbeddingGenerator = lambda *a, **k: embedder
+    store = VectorStore(backend="inmemory", dimension=info["dimension"])
+    # O índice não guarda o texto: vai nos metadados, de onde o retriever o lê.
+    # parallel=False e lotes pequenos: com o paralelo por defeito o ONNX fica com
+    # ~1 GB a mais de RAM (medido com 1330 pedaços) e não indexa mais depressa.
+    store.add_documents(
+        [d["text"] for d in docs],
+        metadata=[{"node_id": str(i), "text": d["text"]} for i, d in enumerate(docs)],
+        parallel=False,
+        batch_size=8,
+    )
+    hybrid = HybridSearch(vector_store=store)
+    hybrid.embedding_generator = embedder  # a pergunta tem de usar o mesmo modelo
+
+    graph = ContextGraph(advanced_analytics=False)
+    last_of_source = {}
+    for i, d in enumerate(docs):
+        graph.add_node(str(i), "chunk", content=d["text"])
+        if d["url"] in last_of_source:
+            graph.add_edge(last_of_source[d["url"]], str(i), "next")
+        last_of_source[d["url"]] = str(i)
+    # hops=0: o retriever expandiria também os resultados fracos (abaixo de
+    # KB_MIN_SCORE); a expansão é feita em _semantica_scores, só a partir dos bons.
+    return SemanticaRetriever(graph=graph, hybrid=hybrid, hops=0, top_k=6)
+
+
 class KnowledgeBase:
     def __init__(self, docs):
         self.docs = docs
         self.bm25 = BM25Okapi([tokens(d["text"]) for d in docs]) if docs else None
+        self.semantica = None
+        self.last_backend = "bm25"
+        if KB_BACKEND == "semantica" and docs:
+            try:
+                self.semantica = _build_semantica(docs)
+            except Exception as exc:
+                print(f"[kb] semantica desligado, uso BM25: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+    @property
+    def backend(self):
+        return "semantica" if self.semantica else "bm25"
+
+    def _semantica_scores(self, query: str):
+        """Pontuação por documento vinda do Semantica; {} se não houver nada relevante."""
+        try:
+            found = self.semantica.invoke(query)
+        except Exception as exc:
+            print(f"[kb] semantica falhou, uso BM25: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return {}
+        hits = {int(d.metadata["node_id"]): d.metadata["score"] for d in found if d.metadata["score"] >= KB_MIN_SCORE}
+        if not hits:
+            return {}
+        # Vizinhos no grafo (pedaços seguidos da mesma fonte) dos bons resultados,
+        # atrás de todos eles; o KB_MAX_CHARS decide quantos cabem.
+        neighbour = min(hits.values()) / 2
+        for node_id in list(hits):
+            for n in self.semantica.graph.get_neighbors(str(node_id), hops=KB_GRAPH_HOPS) if KB_GRAPH_HOPS else []:
+                hits.setdefault(int(n["id"]), neighbour)
+        return hits
 
     @classmethod
     def load(cls, refresh: bool = True):
@@ -177,10 +265,16 @@ class KnowledgeBase:
         entre versões da mesma entidade fica a da língua pedida. Os modelos
         pequenos tendem a responder na língua dos excertos.
         """
-        q = tokens(query)
-        if not self.bm25 or not q:
-            return []
-        scores = list(self.bm25.get_scores(q))
+        found = self._semantica_scores(query) if self.semantica else {}
+        if found:
+            self.last_backend = "semantica"
+            scores = [found.get(i, 0.0) for i in range(len(self.docs))]
+        else:
+            self.last_backend = "bm25"
+            q = tokens(query)
+            if not self.bm25 or not q:
+                return []
+            scores = list(self.bm25.get_scores(q))
         if lang:
             for i, d in enumerate(self.docs):
                 if d["lang"] == lang:
@@ -203,7 +297,9 @@ class KnowledgeBase:
 
 if __name__ == "__main__":
     kb = KnowledgeBase.load()
-    print(f"{len(kb.docs)} documentos em {KB_PATH} (fonte: {KB_SOURCE})")
+    print(f"{len(kb.docs)} documentos em {KB_PATH} (fonte: {KB_SOURCE}, pesquisa: {kb.backend})")
     if len(sys.argv) > 1:
-        for d in kb.search(" ".join(sys.argv[1:])):
+        results = kb.search(" ".join(sys.argv[1:]))
+        print(f"respondeu: {kb.last_backend}")
+        for d in results:
             print(f"\n--- {d['title']} [{d['lang']}] {d['url']}\n{d['text'][:400]}")

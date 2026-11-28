@@ -69,7 +69,10 @@ services:
 
   # --- Chatbot ----------------------------------------------------------------
   chatbot:
-    build: .
+    build:
+      context: .
+      args:
+        KB_BACKEND: ${KB_BACKEND:-bm25}
     restart: unless-stopped
     depends_on:
       - llama

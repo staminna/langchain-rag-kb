@@ -33,6 +33,7 @@ One `docker compose up` starts everything. The model (Qwen3-1.7B, Apache-2.0) is
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server`) | CPU inference, OpenAI-compatible API | MIT |
 | [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) (GGUF by [unsloth](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)) | Model | Apache-2.0 |
 | [rank-bm25](https://github.com/dorianbrown/rank_bm25) | Knowledge base search | Apache-2.0 |
+| [Semantica](https://github.com/semantica-agi/semantica) + [FastEmbed](https://github.com/qdrant/fastembed) (optional) | Knowledge graph + local embeddings search | MIT / Apache-2.0 |
 | [FastAPI](https://github.com/fastapi/fastapi) | API and chat page | MIT |
 | [Langfuse](https://github.com/langfuse/langfuse) (optional) | Observability | MIT (core) |
 
@@ -99,6 +100,51 @@ To see what the search returns for a question:
 docker compose exec chatbot python kb.py "what are your opening hours?"
 ```
 
+### Semantica search (optional)
+
+BM25 matches keywords only. With `KB_BACKEND=semantica`, the knowledge base also goes into a [Semantica](https://pypi.org/project/semantica/) knowledge graph (`semantica[langchain]`), and `SemanticaRetriever` searches it by meaning, using local embeddings on CPU:
+
+- **Search by meaning.** Each excerpt is embedded with a small multilingual model (`KB_EMBED_MODEL`, FastEmbed/ONNX, no GPU). A question matches excerpts with a similar meaning, even when they share no words with it.
+- **Graph.** Each excerpt is a node, linked to the next excerpt of the same file or page. When an excerpt matches, the ones after it come along too (`KB_GRAPH_HOPS`, default `1`; `0` turns it off), within `KB_MAX_CHARS`.
+- **BM25 fallback.** BM25 answers instead when no excerpt reaches `KB_MIN_SCORE` (default `0.3`), when the embedding model doesn't load, or when Semantica fails. Language preference works the same with both.
+
+```bash
+echo KB_BACKEND=semantica >> .env
+docker compose up -d --build     # rebuild: semantica is only installed when it's turned on
+docker compose exec chatbot python kb.py "what are your opening hours?"   # shows which search answered
+```
+
+It costs ~600 MB more of image (semantica brings pandas, scipy, scikit-learn, pyarrow and onnxruntime), **~850 MB more of RAM** (mostly the embedding model; it barely grows with the knowledge base), and a ~230 MB model download on first start (kept in `./data/fastembed`). Each start re-embeds the knowledge base: ~13 ms per excerpt on a fast laptop CPU (500 excerpts ≈ 7 s), more on a small server.
+
+#### BM25 vs Semantica
+
+**Search only** (`kb.search`, 300 questions per row, Apple M5 Pro):
+
+| Excerpts | Backend | p50 | p95 | Requests/s (1 thread) | Requests/s (4 threads) | Start | Peak RAM |
+|---|---|---|---|---|---|---|---|
+| 5 | BM25 | 0.01 ms | 0.02 ms | 63,900 | 45,200 | 0.06 s | 35 MB |
+| 5 | Semantica | 2.4 ms | 2.9 ms | 416 | 744 | 1.5 s | 890 MB |
+| 500 | BM25 | 0.23 ms | 0.32 ms | 4,350 | 3,960 | 0.3 s | 56 MB |
+| 500 | Semantica | 3.0 ms | 3.5 ms | 323 | 652 | 6.9 s | 896 MB |
+| 1,330 | BM25 | 0.57 ms | 0.81 ms | 1,720 | 1,280 | 0.75 s | 60 MB |
+| 1,330 | Semantica | 3.9 ms | 4.3 ms | 260 | 479 | 17.7 s | 904 MB |
+
+**End to end** (`POST /chat` with the example knowledge base; llama-server with Qwen3-1.7B on CPU only, 4 threads, `--parallel 2`; answer cache off):
+
+| | BM25 | Semantica |
+|---|---|---|
+| First token, p50 | 0.77 s | 1.51 s |
+| Full answer, p50 / mean | 1.41 / 2.33 s | 1.87 / 3.36 s |
+| Requests/s, 1 / 2 / 4 clients | 0.43 / 0.58 / 0.64 | 0.30 / 0.58 / 0.73 |
+| Prompt tokens per request | 94 | 194 |
+
+- The search itself costs ~3–4 ms, which is nothing next to the model.
+- Under load both reach the same requests/s, because the llama-server slots are the limit.
+- One question at a time, Semantica answers ~1 s slower. It usually sends 2–4 excerpts where BM25 sends one, so each prompt is ~2× longer. `KB_GRAPH_HOPS=0` or a lower `KB_MAX_CHARS` shortens it.
+- On the 5-excerpt example the answers were about the same. Semantica pays off on larger knowledge bases, where questions use different words from the text.
+
+Each end-to-end figure comes from one run of 10–20 requests on a laptop CPU, so take the per-second numbers as rough.
+
 If the content has addresses or text that must not reach the public, set `KB_STRIP_PATTERN` to a regular expression. Anything that matches is removed from the documents.
 
 ## Configuration
@@ -115,6 +161,8 @@ Everything goes in `.env` (see [.env.example](.env.example)):
 | `MAX_ANSWER_TOKENS` | `250` | Maximum answer length |
 | `MAX_HISTORY_TOKENS` | `800` | How much history goes into the prompt |
 | `KB_MAX_CHARS` | `1600` | How much knowledge base text goes into the prompt (less = faster) |
+| `KB_BACKEND` | `bm25` | `semantica` for knowledge graph + embeddings search, with BM25 as fallback (needs `--build`) |
+| `KB_EMBED_MODEL`, `KB_GRAPH_HOPS`, `KB_MIN_SCORE` | multilingual MiniLM, `1`, `0.3` | Semantica: embedding model (any FastEmbed model), graph expansion, minimum similarity |
 | `LLM_TEMPERATURE` | `0.1` | Low, so answers stick to the excerpts |
 | `CHAT_BIND`, `CHAT_PORT` | `127.0.0.1`, `8000` | Where the chatbot listens |
 
@@ -142,6 +190,7 @@ What matters most is how much knowledge base text goes into each question (`KB_M
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+# optional, for KB_BACKEND=semantica:  .venv/bin/pip install -r requirements-semantica.txt
 # a llama-server running on localhost:8080, e.g.:
 #   llama-server -hf unsloth/Qwen3-1.7B-GGUF:Q4_K_M --jinja --reasoning-budget 0 -c 6144 --parallel 2
 .venv/bin/uvicorn app:app --port 8000
