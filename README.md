@@ -29,7 +29,7 @@ One `docker compose up` starts everything. The model (Qwen3-1.7B, Apache-2.0) is
 
 | Component | Role | License |
 |---|---|---|
-| [LangGraph](https://github.com/langchain-ai/langgraph) / [LangChain](https://github.com/langchain-ai/langchain) | Graph, memory, model client | MIT |
+| [LangGraph](https://github.com/langchain-ai/langgraph) / [LangChain](https://github.com/langchain-ai/langchain) ([docs](https://docs.langchain.com/oss/python/langchain/), [UI docs](https://docs.langchain.com/oss/python/langchain/ui.md)) | Graph, memory, model client | MIT |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server`) | CPU inference, OpenAI-compatible API | MIT |
 | [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) (GGUF by [unsloth](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)) | Model | Apache-2.0 |
 | [rank-bm25](https://github.com/dorianbrown/rank_bm25) | Knowledge base search | Apache-2.0 |
