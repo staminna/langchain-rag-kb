@@ -194,7 +194,7 @@ async def lifespan(app: FastAPI):
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     # Lê a fonte da knowledge base no arranque; reiniciar o container atualiza-a.
     kb = await asyncio.to_thread(KnowledgeBase.load)
-    print(f"[kb] {len(kb.docs)} documentos", flush=True)
+    print(f"[kb] {len(kb.docs)} documentos (pesquisa: {kb.backend})", flush=True)
     # O checkpointer guarda cada conversa (thread_id) em SQLite.
     print(f"[langfuse] {'ligado a ' + os.getenv('LANGFUSE_HOST', '?') if langfuse_handler else 'desligado'}", flush=True)
     async with AsyncSqliteSaver.from_conn_string(DB_PATH) as saver:

@@ -1,0 +1,4 @@
+# Só com KB_BACKEND=semantica (o Dockerfile instala isto quando o build arg o pede).
+# fastembed (ONNX) em vez do extra embeddings-local, que traz o torch (GBs).
+semantica[langchain]==0.7.*
+fastembed==0.9.*
