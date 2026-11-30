@@ -1,20 +1,21 @@
 # langchain-rag-kb
 
-A chatbot over your own knowledge base, **100% open source and self-hosted**: LangGraph + LangChain for the logic, **llama.cpp** to run the model on CPU (no GPU, no paid APIs), **BM25** search over your documents and, optionally, **Langfuse** for observability.
+A chatbot over your own knowledge base, **100% open source and self-hosted**: LangGraph + LangChain for the logic, **llama.cpp** to run the model on CPU (no GPU, no paid APIs), **BM25** search over your documents (or, optionally, **Semantica** knowledge graph + local embeddings search) and, optionally, **Langfuse** for observability.
 
 One `docker compose up` starts everything. The model (Qwen3-1.7B, Apache-2.0) is downloaded from HuggingFace on first start.
 
 ```
  browser ──▶ chatbot (FastAPI + LangGraph) ──▶ llama (llama.cpp, Qwen3-1.7B)
                 │        │
-                │        └─▶ knowledge base (BM25 over ./knowledge, a sitemap or your own source)
+                │        └─▶ knowledge base (BM25, or Semantica graph + embeddings, over ./knowledge, a sitemap or your own source)
                 ├─▶ SQLite (conversations, LangGraph checkpointer)
                 └─▶ Langfuse (optional: a trace for every request)
 ```
 
 ## Features
 
-- **Simple, lightweight RAG**: for each question, the most relevant excerpts from the knowledge base are sent to the model. Search is BM25 (keywords): no embedding model and no extra RAM.
+- **Simple, lightweight RAG**: for each question, the most relevant excerpts from the knowledge base are sent to the model. Search is BM25 (keywords) by default: no embedding model and no extra RAM.
+- **Optional search by meaning** with [Semantica](#semantica-search-optional) (`KB_BACKEND=semantica`): a knowledge graph plus local CPU embeddings, so questions match excerpts even without shared words. BM25 stays as the fallback.
 - **Per-conversation memory** with LangGraph's SQLite checkpointer. Recent history is trimmed to fit the context window.
 - **Streaming answers** in a simple chat page, with configurable suggested questions. Links and bold text are rendered.
 - **Answers in the question's language**: Portuguese or English questions are detected, and the search prefers excerpts in that language.
@@ -44,6 +45,7 @@ It doesn't use LangGraph Server or LangSmith, which aren't open source. LangGrap
 - Docker with Docker Compose v2.24 or newer.
 - **Chatbot only**: 2 vCPUs and ~2 GB of free RAM.
 - **With Langfuse**: ~2 GB more RAM.
+- **With Semantica** (`KB_BACKEND=semantica`): ~850 MB more RAM, ~600 MB more image and a ~230 MB embedding model.
 - ~1.5 GB of disk for the model and images, plus ~3 GB with Langfuse.
 
 ## Getting started
@@ -199,7 +201,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ## Limitations
 
 - **Small model**: the 1.7B sometimes mixes up information from different excerpts, e.g. attributing a piece of equipment to the wrong room. For more accuracy, use a larger model.
-- **Keyword search**: it doesn't understand synonyms. If people ask using words that aren't in your documents (e.g. "where are you?" vs "address"), add those words to the section title.
+- **Keyword search** (default BM25): it doesn't understand synonyms. If people ask using words that aren't in your documents (e.g. "where are you?" vs "address"), add those words to the section title, or turn on [Semantica search](#semantica-search-optional), which matches by meaning at the cost of more RAM and slightly longer prompts.
 - **Language detection** only distinguishes Portuguese and English. Questions in other languages are treated as Portuguese.
 - **Limited context** (3072 tokens per request by default): only recent history goes into the prompt.
 
